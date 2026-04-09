@@ -1,190 +1,150 @@
----
-name: mac-space-reclaim
-description: Diagnose and reclaim disk space on macOS. Specifically targets the /System/Volumes/Data/private/tmp + Time Machine snapshot trap that can silently consume 100GB+ without explanation. Requires sudo for full cleanup, but provides complete guidance.
-author: 虾弟兄 🦐
-metadata:
-  openclaw:
-    emoji: "💾"
-    os: ["darwin"]
-    requires:
-      bins: ["du", "df", "tmutil", "diskutil", "mole"]
-    install:
-      - id: brew
-        kind: brew
-        formula: mole
-        bins: ["mo"]
-        label: "brew install mole"
+# mac-space-reclaim
+
+macOS 系统空间诊断与清理技能。当用户说"清理磁盘"、"清理空间"、"系统数据太大"、"磁盘满了"、"mac 清理"时触发此 Skill。
+
+> ⚠️ **核心价值**：解决 macOS 特有的 `/System/Volumes/Data/private/tmp` + Time Machine 快照陷阱，这种情况下 `df` 显示磁盘满但 `du` 找不到原因。
+
+## 基本信息
+
+- **Base directory**: `{workspace}/skills/mac-space-reclaim`
+- **脚本目录**: `{base_dir}/scripts/`
+- **平台**: macOS（Intel & Apple Silicon）
+- **需要**: `du`, `df`, `tmutil`, `diskutil`（系统自带）
+
 ---
 
-# Mac Space Reclaim
+## 核心问题诊断流程
 
-> [!WARNING]
-> **Always run `df -h /` FIRST.** A full `/tmp` + Time Machine local snapshot can look like a "System Data" leak, but is actually reclaimable once the snapshot is deleted.
+当 `df` 和 `du` 结果不符时，按以下顺序排查：
 
-## Quick Diagnosis
-
-```bash
-df -h /
-tmutil listlocalsnapshotdates /
-diskutil apfs listSnapshots /
+```
+1. df -h /                      # 查看实际磁盘使用
+2. sudo du -sh /System/Volumes/Data/*  # 查看 Data 卷占用
+3. tmutil listlocalsnapshotdates /     # 检查 Time Machine 快照
+4. du -sh /tmp                         # 检查 /tmp
 ```
 
-## Key Insight: The /tmp + Time Machine Trap
+**关键信号**：
+- `df` 显示已用 95%+，`du` 找不到大文件 → **Time Machine 快照锁定**
+- `/System/Volumes/Data/private` 异常大 → **/tmp 堆积**
 
-On macOS, `/tmp` → `/System/Volumes/Data/private/tmp`
+---
 
-- macOS writes caches to `/tmp` (npm, Homebrew, browsers, etc.)
-- Time Machine local snapshots **hold references to deleted files**
-- Deleted files in `/tmp` are still counted as "used" because the snapshot references them
-- `df` shows full disk, but `du` shows normal usage → **snapshot is the cause**
+## 工作流程
 
-## Normal Workflow (Non-Sudo)
+### 第一步：扫描
 
 ```bash
-# Preview what mole will clean
-mo clean --dry-run
-
-# Run cleanup (no sudo needed)
-mo clean
+bash {base_dir}/scripts/scan.sh
 ```
 
-Typical reclaim: 3–8 GB of user-level caches.
-
-## System-Level Cleanup (Requires Sudo)
-
-### Step 1: Check What's in /tmp
+或分步执行：
 
 ```bash
-sudo du -sh /System/Volumes/Data/private/tmp/* 2>/dev/null | sort -rh | head -20
-```
-
-### Step 2: Check for Large Directories in /System/Volumes/Data
-
-```bash
+# 系统卷占用
 sudo du -sh /System/Volumes/Data/* 2>/dev/null | sort -rh | head -20
-```
 
-If `/System/Volumes/Data/private` is 100GB+, that's the /tmp issue.
-
-### Step 3: Clear /tmp (Usually Safe)
-
-```bash
-sudo rm -rf /System/Volumes/Data/private/tmp/*
-```
-
-This removes cached files. Safe because /tmp is meant for temporary data.
-
-### Step 4: Delete Time Machine Snapshot to Reclaim Space
-
-Even after clearing /tmp, space won't appear until the snapshot referencing deleted files is removed.
-
-**Find snapshots:**
-```bash
+# Time Machine 快照
 tmutil listlocalsnapshotdates /
-diskutil apfs listSnapshots /
+
+# /tmp 大小
+du -sh /tmp/*
 ```
 
-**Delete all local snapshots:**
+### 第二步：清理 /tmp（关键步骤）
+
 ```bash
+# 先清理 /tmp 内容
+sudo rm -rf /System/Volumes/Data/private/tmp/*
+
+# 验证
+du -sh /System/Volumes/Data/private/tmp
+```
+
+### 第三步：删除快照（释放空间）
+
+```bash
+# 查看快照
+tmutil listlocalsnapshotdates /
+
+# 删除所有快照
 tmutil deletelocalsnapshots /
 ```
 
-**Delete specific snapshot:**
-```bash
-diskutil apfs deleteSnapshot <volume-disk-id> -uuid <uuid>
-# Example:
-diskutil apfs deleteSnapshot disk5s1 -uuid 840EB9F1-35DD-44AF-A692-804DA8430A8D
-```
+> **重要**：仅清理 /tmp 不够，必须删快照才能真正释放空间。因为快照引用了已删除的文件。
 
-### Step 5: Verify
+### 第四步：验证
 
 ```bash
 df -h /
 ```
 
-Expected: massive increase in available space.
+预期：可用空间大幅增加。
 
-## Complete Scan (Full Disk Analysis)
+---
 
-### User-Level (No Sudo Required)
+## 清理目标速查
 
+| 目标 | 命令 | 预计释放 |
+|------|------|----------|
+| `/tmp` 堆积 | `bash clean.sh tmp` | 10-200 GB |
+| Time Machine 快照 | `bash clean.sh snapshots` | 快照锁定空间 |
+| mole 用户缓存 | `bash clean.sh mole` | 3-8 GB |
+| mole 系统级（需sudo） | `bash clean.sh mole-sudo` | 10-50 GB |
+| npm 缓存 | `bash clean.sh npm` | 100MB-2GB |
+| Docker 未使用 | `bash clean.sh docker` | 1-10 GB |
+
+---
+
+## 安全规则
+
+1. **禁止删除系统目录**：`/System`、`/Library`、`/usr`
+2. **禁止删除用户文件**：Desktop、Documents、Downloads 需用户确认
+3. **/tmp 清理前确认**：确保无正在使用的临时文件
+4. **快照删除不可逆**：确认无需要回滚的系统状态
+5. **执行后验证**：每次清理后运行 `df -h /` 确认结果
+
+---
+
+## 已知问题案例
+
+### Mac mini 2024: System Data 196GB
+
+**现象**：macOS 存储管理显示 System Data 占用 196GB，但 du 找不到大文件。
+
+**根因**：
+1. `/System/Volumes/Data/private/tmp` 长期积累 144GB 缓存
+2. Time Machine 本地快照锁定已删除文件
+3. df 和 du 结果严重不符
+
+**解决**：
 ```bash
-# Quick overview
-df -h /
-
-# User directory sizes
-du -sh ~/Library ~/Desktop ~/Documents ~/Downloads ~/Movies 2>/dev/null
-
-# Ollama models (often 5-10 GB)
-du -sh ~/.ollama
-
-# npm/developer caches
-du -sh ~/.npm ~/.cache 2>/dev/null
-
-# Mole scan
-mo clean --dry-run
+sudo rm -rf /System/Volumes/Data/private/tmp/*
+tmutil deletelocalsnapshots /
 ```
 
-### System-Level (Sudo Required)
+**结果**：196GB → 11GB 已用，151GB 可用
+
+**教训**：macOS 的 `/tmp` 是 `/System/Volumes/Data/private/tmp` 的符号链接，缓存长期积累后会形成巨量"影子空间"，只有删快照才能回收。
+
+---
+
+## 安装依赖
 
 ```bash
-# Data volume
-sudo du -sh /System/Volumes/Data/* 2>/dev/null | sort -rh | head -20
-
-# Root level
-sudo du -sh /* 2>/dev/null | sort -rh | head -20
-
-# Check for Time Machine snapshots
-tmutil listlocalsnapshotdates /
-diskutil apfs listSnapshots /
+# mole（推荐安装）
+brew install mole
 ```
 
-## Common Reclaimable Targets
+---
 
-| Path | Typical Size | Reclaimable? |
-|------|-------------|--------------|
-| `~/.ollama/models` | 5-10 GB | ✅ Yes (re-download models if needed) |
-| `~/.npm/_cacache` | 1-3 GB | ✅ Yes |
-| `~/.cache` | 1-5 GB | ✅ Yes |
-| `/System/Volumes/Data/private/tmp` | 0-200 GB | ✅ Yes (see trap above) |
-| `~/Library/Application Support/Google/Chrome` | 500MB-2GB | ✅ Yes |
-| `~/Library/Caches/*` | 500MB-3GB | ✅ Yes |
-| `~/Library/Logs` | 0-500MB | ✅ Yes |
-| `~/.docker/Data` | 100MB-10GB | ✅ Yes (docker system prune) |
-| Time Machine local snapshots | 10-200GB | ✅ Yes (tmutil deletelocalsnapshots) |
-| Xcode DerivedData | 1-20GB | ⚠️ Only if not using Xcode actively |
-| Homebrew cache (`/opt/homebrew/Cellar`) | 1-10GB | ✅ Yes (brew cleanup) |
+## 文件结构
 
-## Why Not Just Use macOS "System Data" Category?
-
-The macOS Storage UI shows "System Data" = `/System/Volumes/Data` minus user files.
-It includes caches, logs, snapshots, and temp files — but **doesn't tell you which**.
-The `/tmp` + Time Machine snapshot combo can consume 100GB+ without any obvious file visible.
-`du` shows normal, `df` shows full → snapshot is the culprit.
-
-## Runbook: "Disk Full but du doesn't show why"
-
-1. `df -h /` → if 95%+ full but `du` doesn't explain it → **Time Machine snapshot**
-2. `tmutil listlocalsnapshotdates /` → if entries exist → snapshot is locking space
-3. `tmutil deletelocalsnapshots /` → delete snapshot → space reclaims
-
-## Runbook: "Want to do a full cleanup"
-
-1. `mo clean --dry-run` → preview
-2. `mo clean` → clean user caches
-3. `sudo mo clean` → clean system caches (if sudo available)
-4. `brew cleanup` → clean Homebrew
-5. `docker system prune -a` → clean Docker (if using)
-6. `tmutil deletelocalsnapshots /` → remove Time Machine snapshots
-
-## Skill Metadata
-
-This skill documents the following learned case:
-
-> [!CASE]
-> **Mac mini 2024: 196GB "System Data" mystery**
-> - Cause: `/System/Volumes/Data/private/tmp` accumulated 144GB of developer caches
-> - Hidden by: Time Machine local snapshot referencing deleted files
-> - Solution: `sudo rm -rf /System/Volumes/Data/private/tmp/*` + `tmutil deletelocalsnapshots /`
-> - Result: 196GB → 11GB used, 151GB free
-> - Lesson: Always check for Time Machine snapshots when `df` and `du` disagree
+```
+mac-space-reclaim/
+├── README.md          # 本文档
+├── SKILL.md           # Skill 元数据（AI Agent 使用）
+└── scripts/
+    ├── scan.sh        # 扫描脚本
+    └── clean.sh       # 清理脚本
+```
